@@ -1,7 +1,7 @@
 {
-  "version": "1.1.13",
-  "build": 31,
-  "message": "단식 기록이 채팅과 같아집니다",
+  "version": "1.1.14",
+  "build": 32,
+  "message": "만화를 사이트에서 찾아 추가할 수 있습니다",
   "force": false,
   "apkUrl": "",
   "playStoreUrl": "https://play.google.com/store/apps/details?id=com.kkd.discipline_tracker",

@@ -36,6 +36,7 @@ import '../widgets/network_status_chip.dart';
 import '../services/theme_mode_service.dart';
 import '../models/chapter.dart';
 import 'series_screen.dart';
+import 'browse_catalog_screen.dart';
 import 'completed_library_screen.dart';
 import 'reader_screen.dart';
 import 'webview_reader_screen.dart';
@@ -1216,6 +1217,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 ),
                 section('가져오기'),
                 ListTile(
+                  leading: const Icon(Icons.travel_explore_rounded),
+                  title: const Text('사이트에서 찾아 추가'),
+                  onTap: () => close('browse'),
+                ),
+                ListTile(
                   leading: const Icon(Icons.add_rounded),
                   title: const Text('링크로 추가'),
                   onTap: () => close('add'),
@@ -1367,10 +1373,70 @@ class _LibraryScreenState extends State<LibraryScreen> {
       case 'add':
         await _showAddDialog();
         break;
+      case 'browse':
+        await _openBrowseCatalog();
+        break;
       case 'pending':
         _selectSeriesWithPending();
         break;
     }
+  }
+
+  /// 사이트 목록을 앱 안에서 열고, 포스터 옆 + 버튼으로 바로 서재에 넣습니다.
+  Future<void> _openBrowseCatalog() async {
+    final existingIds = _storage.getAllSeries().map((s) => s.id).toSet();
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => BrowseCatalogScreen(
+          existingSeriesIds: existingIds,
+          onAddSeries: (url, title) async {
+            final series = await _fetcher.registerSeries(
+              url,
+              customTitle: title.isNotEmpty ? title : null,
+              bypassRunner: _bypass,
+            );
+            existingIds.add(series.id);
+            await _rememberPickedSeries(series);
+            if (!mounted) return;
+            setState(() {
+              _rebuildStatsAndSort(_storage.getActiveSeries());
+              _syncMessage = '"${series.title}" 서재에 추가됨';
+            });
+          },
+        ),
+      ),
+    );
+  }
+
+  /// 상단 + 버튼: 사이트에서 찾기 / 링크로 추가 중 고릅니다.
+  Future<void> _showAddChooser() async {
+    final selected = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.travel_explore_rounded),
+              title: const Text('사이트에서 찾아 추가'),
+              subtitle: const Text('목록을 보고 포스터 옆 + 를 누르세요'),
+              onTap: () => Navigator.pop(sheetContext, 'browse'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.link_rounded),
+              title: const Text('링크로 추가'),
+              subtitle: const Text('만화 주소를 붙여넣기'),
+              onTap: () => Navigator.pop(sheetContext, 'add'),
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (selected == 'browse') await _openBrowseCatalog();
+    if (selected == 'add') await _showAddDialog();
   }
 
   Future<void> _showAddDialog() async {
@@ -1807,6 +1873,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
         actions: [
           if (!_hasSelection) const NetworkStatusChip(iconOnly: true),
           if (!_hasSelection) const ThemeToggleButton(),
+          if (!_hasSelection)
+            IconButton(
+              onPressed: _showAddChooser,
+              tooltip: '만화 추가',
+              icon: const Icon(Icons.add_rounded),
+            ),
           IconButton(
             onPressed: _showDownloadQueueSheet,
             tooltip: _hasQueueActivity ? '다운로드 큐 확인' : '다운로드 큐',
@@ -2104,6 +2176,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 child: _EmptyLibrary(
                   cloudMissing: !SupabaseSyncService.instance.isLoggedIn,
                   onAdd: _showAddDialog,
+                  onBrowse: _openBrowseCatalog,
                 ),
               )
             else if (visibleSeries.isEmpty)
@@ -2282,10 +2355,12 @@ class _EmptyLibrary extends StatelessWidget {
   const _EmptyLibrary({
     required this.cloudMissing,
     required this.onAdd,
+    required this.onBrowse,
   });
 
   final bool cloudMissing;
   final VoidCallback onAdd;
+  final VoidCallback onBrowse;
 
   @override
   Widget build(BuildContext context) {
@@ -2306,7 +2381,7 @@ class _EmptyLibrary extends StatelessWidget {
           Text(
             cloudMissing
                 ? '만화 클라우드에 로그인되어 있지 않습니다. 모드 화면에서 만화 로그인을 다시 해 주세요.'
-                : '링크로 만화를 추가해 보세요',
+                : '사이트에서 찾거나 링크로 만화를 추가해 보세요',
             style: Theme.of(
               context,
             ).textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
@@ -2314,8 +2389,14 @@ class _EmptyLibrary extends StatelessWidget {
           ),
           const SizedBox(height: 24),
           FilledButton.icon(
+            onPressed: onBrowse,
+            icon: const Icon(Icons.travel_explore_rounded),
+            label: const Text('사이트에서 찾기'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
             onPressed: onAdd,
-            icon: const Icon(Icons.add_rounded),
+            icon: const Icon(Icons.link_rounded),
             label: const Text('링크로 추가'),
           ),
         ],
