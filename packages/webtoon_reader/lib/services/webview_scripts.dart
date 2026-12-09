@@ -2357,11 +2357,29 @@ class WebViewScripts {
 })();
 ''';
 
+  /// 정상 페이지에도 들어가는 Cloudflare 감시 스크립트 경로입니다.
+  /// 이것만으로 사람 확인 화면이라고 보면 안 됩니다.
+  static final _cloudflareMonitorScript = RegExp(
+    r'''challenge-platform/[^"'\s>]*scripts/jsd''',
+  );
+
+  /// Cloudflare 사람 확인(보안 확인) 화면인지 판단합니다.
   static bool isCloudflareHtml(String? html) {
     if (html == null || html.isEmpty) return false;
-    return html.contains('Just a moment') ||
-        html.contains('challenge-platform') ||
-        html.contains('cf-browser-verification');
+    // 실제 본문이 있으면 확인 화면이 아닙니다.
+    if (html.contains('ep-row-v2-link') ||
+        html.contains('vw-main') ||
+        html.contains('vw-imgs')) {
+      return false;
+    }
+    if (html.contains('_cf_chl_opt') ||
+        html.contains('cf-browser-verification') ||
+        html.contains('Just a moment')) {
+      return true;
+    }
+    return html
+        .replaceAll(_cloudflareMonitorScript, '')
+        .contains('challenge-platform');
   }
 
   static bool isAdVerificationHtml(String? html) {

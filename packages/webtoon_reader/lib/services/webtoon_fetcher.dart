@@ -230,7 +230,9 @@ class WebtoonFetcher {
     final title = raw?.trim();
     if (title == null || title.isEmpty) return fallbackId;
     if (title.startsWith('u-tt-') || title.startsWith('tt-')) return fallbackId;
-    return title;
+    // 브라우저 제목에는 ' | 사이트 이름'이 붙어 옵니다.
+    final withoutSite = title.replaceAll(RegExp(r'\s*\|.*$'), '').trim();
+    return withoutSite.isEmpty ? title : withoutSite;
   }
 
   Future<Series> addSeriesFromUrl(
@@ -454,7 +456,10 @@ class WebtoonFetcher {
         updatedSeries = updatedSeries.copyWith(
           coverUrl: coverUrl,
           coverPath: coverPath,
-          clearCoverPath: coverPath == null && coverUrlChanged,
+          // 새 표지를 못 받았으면 갖고 있던 표지를 그대로 둡니다.
+          clearCoverPath: coverPath == null &&
+              coverUrlChanged &&
+              !_coverFileExists(updatedSeries.coverPath),
         );
       } else if (updatedSeries.coverUrl != null &&
           updatedSeries.coverUrl!.isNotEmpty &&
@@ -625,6 +630,7 @@ class WebtoonFetcher {
 
     ChapterListFetchResult? result;
     var seriesUrl = _normalizeChapterFetchUrl(series.url);
+    final challengeHitsBefore = _httpChallengeHits;
     for (var attempt = 0; attempt < 3; attempt++) {
       if (attempt > 0) {
         await Future<void>.delayed(Duration(milliseconds: 400 * attempt));
@@ -634,22 +640,33 @@ class WebtoonFetcher {
       if (result != null && result.chapters.isNotEmpty) {
         return result;
       }
+      // 사람 확인이 걸리면 같은 요청을 반복해도 통과하지 못합니다.
+      if (_httpChallengeHits != challengeHitsBefore) break;
     }
+    final httpChallenged = _httpChallengeHits != challengeHitsBefore;
 
     controller.check();
-    _emit(onProgress, FetchPhase.parsing, '회차 목록 확인 중...');
+    _emit(
+      onProgress,
+      httpChallenged ? FetchPhase.cloudflare : FetchPhase.parsing,
+      httpChallenged ? '사이트가 사람 확인을 요구합니다 · 잠시 기다리는 중...' : '회차 목록 확인 중...',
+    );
     result = await _fetchChapterListViaHeadless(
       seriesUrl,
       controller: controller,
       onProgress: onProgress,
+      challengeExpected: httpChallenged,
     );
     if (result != null && result.chapters.isNotEmpty) {
       return result;
     }
 
-    final probeHtml = await _fetchHtmlRaw(seriesUrl);
-    final cloudflare =
-        probeHtml != null && WebViewScripts.isCloudflareHtml(probeHtml);
+    var cloudflare = httpChallenged;
+    if (!cloudflare) {
+      final probeHtml = await _fetchHtmlRaw(seriesUrl);
+      cloudflare = _httpChallengeHits != challengeHitsBefore ||
+          (probeHtml != null && WebViewScripts.isCloudflareHtml(probeHtml));
+    }
 
     if ((result == null || result.chapters.isEmpty) && bypassRunner != null) {
       controller.check();
@@ -657,14 +674,16 @@ class WebtoonFetcher {
         onProgress,
         cloudflare ? FetchPhase.cloudflare : FetchPhase.parsing,
         cloudflare
-            ? '브라우저에서 회차 목록을 확인해 주세요'
+            ? '브라우저에서 사람 확인을 완료해 주세요'
             : '회차 목록을 다시 확인하는 중...',
       );
       final js = WebViewScripts.extractChapters(seriesUrl);
       final bypassJson = await bypassRunner(
         seriesUrl,
         js,
-        '회차 목록이 보이면 [가져오기]를 눌러 주세요',
+        cloudflare
+            ? '사이트의 사람 확인을 직접 완료해 주세요. 통과하면 회차 목록을 자동으로 가져옵니다'
+            : '회차 목록이 보이면 자동으로 가져옵니다. 안 되면 [가져오기]를 눌러 주세요',
       );
       controller.check();
       if (bypassJson != null && bypassJson.isNotEmpty) {
@@ -902,11 +921,28 @@ class WebtoonFetcher {
     });
   }
 
+  /// HTTP 요청이 Cloudflare 사람 확인에 막힌 횟수입니다.
+  /// 호출 전후 값을 비교해 이번 요청이 막혔는지 알아냅니다.
+  int _httpChallengeHits = 0;
+
+  bool _isChallengeResponse(int status, Headers headers, List<int>? bytes) {
+    final mitigated = headers.value('cf-mitigated')?.toLowerCase() ?? '';
+    if (mitigated.contains('challenge')) return true;
+    if (status != 403 && status != 503) return false;
+    if (bytes == null || bytes.isEmpty) return false;
+    return WebViewScripts.isCloudflareHtml(
+      utf8.decode(bytes, allowMalformed: true),
+    );
+  }
+
   Future<String?> _fetchHtmlRaw(String url) async {
+    final hitsBefore = _httpChallengeHits;
     final fromDio = await _fetchHtmlRawDio(url);
     if (fromDio != null && fromDio.isNotEmpty) {
       return fromDio;
     }
+    // 사람 확인에 막혔다면 다른 HTTP 클라이언트로도 결과가 같습니다.
+    if (_httpChallengeHits != hitsBefore) return null;
     return _fetchHtmlRawHttpClient(url);
   }
 
@@ -924,10 +960,14 @@ class WebtoonFetcher {
                 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
           },
-          validateStatus: (status) => status != null && status < 500,
+          validateStatus: (status) => status != null,
         ),
       );
       final status = response.statusCode ?? 0;
+      if (_isChallengeResponse(status, response.headers, response.data)) {
+        _httpChallengeHits++;
+        return null;
+      }
       if (status != 200) return null;
       final bytes = response.data;
       if (bytes == null || bytes.isEmpty) return null;
@@ -971,6 +1011,7 @@ class WebtoonFetcher {
     String seriesUrl, {
     required FetchController controller,
     void Function(FetchStatus status)? onProgress,
+    bool challengeExpected = false,
   }) async {
     final tried = <String>{};
     for (final url in _chapterFetchUrlCandidates(seriesUrl)) {
@@ -980,6 +1021,7 @@ class WebtoonFetcher {
         url,
         controller: controller,
         onProgress: onProgress,
+        challengeExpected: challengeExpected,
       );
       if (html == null || html.isEmpty) continue;
       if (WebViewScripts.isCloudflareHtml(html)) continue;
@@ -995,9 +1037,11 @@ class WebtoonFetcher {
     String url, {
     required FetchController controller,
     void Function(FetchStatus status)? onProgress,
+    bool challengeExpected = false,
   }) async {
     HeadlessInAppWebView? headless;
     final completer = Completer<String?>();
+    Timer? challengeGiveUp;
 
     headless = HeadlessInAppWebView(
       initialSettings: createWebViewSettings(),
@@ -1008,7 +1052,14 @@ class WebtoonFetcher {
 
         final html = await _readWebViewHtml(controllerView);
         if (html == null || html.isEmpty) return;
-        if (WebViewScripts.isCloudflareHtml(html)) return;
+        if (WebViewScripts.isCloudflareHtml(html)) {
+          // 보이지 않는 창에서는 사람이 확인을 눌러 줄 수 없습니다.
+          // 저절로 넘어가지 않으면 오래 붙잡지 말고 브라우저 화면으로 넘깁니다.
+          challengeGiveUp ??= Timer(const Duration(seconds: 6), () {
+            if (!completer.isCompleted) completer.complete(null);
+          });
+          return;
+        }
         if (!html.contains('ep-row-v2-link')) {
           final path = Uri.tryParse(url)?.path ?? '';
           if (path.isEmpty || !html.contains(path)) return;
@@ -1028,12 +1079,15 @@ class WebtoonFetcher {
     await headless.run();
     try {
       return await completer.future.timeout(
-        const Duration(seconds: 40),
+        // 사람 확인이 이미 걸린 상태면 페이지 로드 신호가 안 올 때도
+        // 오래 기다리지 않습니다.
+        Duration(seconds: challengeExpected ? 18 : 40),
         onTimeout: () => null,
       );
     } on FetchCancelledException {
       rethrow;
     } finally {
+      challengeGiveUp?.cancel();
       controller.detachWebView();
       try {
         await headless.dispose();
@@ -2810,6 +2864,12 @@ class WebtoonFetcher {
         localPaths: local.localPaths,
         fetchedAt: local.fetchedAt,
         publishedLabel: remote.publishedLabel ?? local.publishedLabel,
+        // 사이트 목록에는 없는 기기·클라우드 쪽 정보입니다.
+        // 넘기지 않으면 새로고침할 때마다 보관 표시가 사라집니다.
+        sitePageTotal: remote.sitePageTotal ?? local.sitePageTotal,
+        pageAspectRatios: local.pageAspectRatios,
+        cloudPageCount: local.cloudPageCount,
+        cloudUploadedAt: local.cloudUploadedAt,
       );
     }).toList();
   }
@@ -2872,6 +2932,17 @@ class WebtoonFetcher {
         return const SyncResult();
       }
 
+      // 브라우저 화면을 한 번 그냥 닫았다면 남은 작품마다 다시 띄우지 않습니다.
+      var browserDeclined = false;
+      final WebViewBypassRunner? guardedRunner = bypassRunner == null
+          ? null
+          : (url, js, hint) async {
+              if (browserDeclined) return null;
+              final value = await bypassRunner(url, js, hint);
+              if (value == null) browserDeclined = true;
+              return value;
+            };
+
       var total = const SyncResult();
       for (var i = 0; i < targets.length; i++) {
         controller.check();
@@ -2885,7 +2956,7 @@ class WebtoonFetcher {
           series,
           controller: controller,
           onProgress: onProgress,
-          bypassRunner: bypassRunner,
+          bypassRunner: guardedRunner,
         );
         total = total.merge(result);
       }
