@@ -1,6 +1,9 @@
 /// Supabase 클라이언트 설정 (anon/publishable key — RLS 필수)
-/// 웹툰 리더 전용 프로젝트 (coad). kkd_mini1(kkd_count) 과 Auth/DB 완전 분리.
+/// 절제와 만화가 함께 쓰는 프로젝트(kkd개인)입니다. 로그인도 하나입니다.
+/// 만화 표는 [schema] 스키마에 있습니다.
 class SupabaseConfig {
+  static const schema = 'webtoon';
+
   static const url = 'https://jpnracwqvvitcactnmkk.supabase.co';
   /// coad 프로젝트 anon key (publishableKey 파라미터로 전달)
   static const publishableKey =

@@ -1,195 +1,176 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:intl/date_symbol_data_local.dart';
-import 'package:provider/provider.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:webtoon_reader/screens/lock_screen.dart';
+import 'package:webtoon_reader/screens/login_screen.dart';
 import 'package:webtoon_reader/services/lock_service.dart';
-import 'package:webtoon_reader/services/supabase_sync_service.dart' as webtoon;
+import 'package:webtoon_reader/services/supabase_sync_service.dart';
+import 'package:webtoon_reader/services/theme_mode_service.dart';
+import 'package:webtoon_reader/theme/app_theme.dart';
 import 'package:webtoon_reader/webtoon_app.dart';
 
-import 'providers/app_state.dart';
-import 'screens/lock_screen.dart';
-import 'screens/login_screen.dart';
-import 'screens/mode_picker_screen.dart';
-import 'screens/shell.dart';
-import 'screens/webtoon_cloud_gate.dart';
-import 'services/biometric_service.dart';
-import 'services/dual_auth.dart';
-import 'services/notification_service.dart';
-import 'services/supabase_sync_service.dart';
-import 'theme/app_theme.dart';
+import 'services/cloud_client.dart';
+import 'services/update_service.dart';
 import 'utils/app_version.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await initializeDateFormatting('ko');
   await AppVersion.load();
-  await NotificationService.instance.init();
+  unawaited(_clearOldNotifications());
 
-  LockService.hostProvidesLock = true;
-  await DualAuth.instance.init();
-  final discipline = DualAuth.instance.disciplineClient;
-  if (discipline != null) {
-    await SupabaseSyncService.instance.attach(discipline);
+  final client = await CloudClient.instance.open();
+  if (client != null) {
+    await SupabaseSyncService.instance.attach(client);
   }
-  final webtoonClient = DualAuth.instance.webtoonClient;
-  if (webtoonClient != null) {
-    await webtoon.SupabaseSyncService.instance.attach(webtoonClient);
-  }
-  webtoon.SupabaseSyncService.instance.hostSignOut = DualAuth.instance.signOut;
 
-  final appState = AppState();
-  LockService.hostLock = appState.lockApp;
-  await appState.load();
-
-  AppColors.bind(appState.isDarkMode ? AppPalette.dark : AppPalette.light);
-  SystemChrome.setSystemUIOverlayStyle(AppTheme.overlay(appState.isDarkMode));
-
-  runApp(
-    ChangeNotifierProvider.value(value: appState, child: const DisciplineApp()),
-  );
+  runApp(const KkdApp());
 }
 
-class DisciplineApp extends StatefulWidget {
-  const DisciplineApp({super.key});
+/// 예전 절제 기능이 예약해 둔 단식·복약 알림을 한 번만 지웁니다.
+Future<void> _clearOldNotifications() async {
+  const doneKey = 'old_discipline_notifications_cleared_v1';
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getBool(doneKey) == true) return;
+    final plugin = FlutterLocalNotificationsPlugin();
+    await plugin.initialize(
+      settings: const InitializationSettings(
+        android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+        iOS: DarwinInitializationSettings(
+          requestAlertPermission: false,
+          requestBadgePermission: false,
+          requestSoundPermission: false,
+        ),
+      ),
+    );
+    await plugin.cancelAll();
+    await prefs.setBool(doneKey, true);
+  } catch (e) {
+    debugPrint('clear notifications: $e');
+  }
+}
+
+class KkdApp extends StatefulWidget {
+  const KkdApp({super.key});
 
   @override
-  State<DisciplineApp> createState() => _DisciplineAppState();
+  State<KkdApp> createState() => _KkdAppState();
 }
 
-class _DisciplineAppState extends State<DisciplineApp>
-    with WidgetsBindingObserver {
-  StreamSubscription<AuthState>? _disciplineAuthSub;
-  StreamSubscription<AuthState>? _webtoonAuthSub;
-  bool _loggedIn = false;
-  AppMode? _mode;
+class _KkdAppState extends State<KkdApp> {
+  final _navigatorKey = GlobalKey<NavigatorState>();
+  StreamSubscription<AuthState>? _authSub;
+  late bool _loggedIn;
+  bool _updateChecked = false;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    _loggedIn = DualAuth.instance.anyLoggedIn;
-    final discipline = DualAuth.instance.disciplineClient;
-    final webtoonClient = DualAuth.instance.webtoonClient;
-    if (discipline != null) {
-      _disciplineAuthSub = discipline.auth.onAuthStateChange.listen((_) {
-        _onAuthChanged();
-      });
-    }
-    if (webtoonClient != null) {
-      _webtoonAuthSub = webtoonClient.auth.onAuthStateChange.listen((_) {
-        _onAuthChanged();
-      });
-    }
-    if (_loggedIn && DualAuth.instance.disciplineLoggedIn) {
-      context.read<AppState>().syncCloud();
-    }
-  }
-
-  void _onAuthChanged() {
-    // 아이패드 Face ID 창은 세션 갱신을 일으킨다. 그때 트리를 다시
-    // 그리면 진행 중인 얼굴 인식이 끊긴다.
-    if (BiometricService.instance.isAuthenticating) return;
-    final loggedIn = DualAuth.instance.anyLoggedIn;
-    if (!mounted) return;
-    setState(() {
-      _loggedIn = loggedIn;
-      if (!loggedIn) _mode = null;
+    final cloud = SupabaseSyncService.instance;
+    _loggedIn = cloud.isLoggedIn;
+    // 세션이 갱신될 때마다 다시 그리면 진행 중인 Face ID 창이 끊깁니다.
+    // 로그인 여부가 실제로 바뀔 때만 다시 그립니다.
+    _authSub = cloud.authStateChanges.listen((_) {
+      final loggedIn = SupabaseSyncService.instance.isLoggedIn;
+      if (!mounted || loggedIn == _loggedIn) return;
+      setState(() => _loggedIn = loggedIn);
     });
-    if (loggedIn && DualAuth.instance.disciplineLoggedIn) {
-      context.read<AppState>().syncCloud();
-    }
+    ThemeModeService.instance.addListener(_onTheme);
   }
 
   @override
   void dispose() {
-    _disciplineAuthSub?.cancel();
-    _webtoonAuthSub?.cancel();
-    WidgetsBinding.instance.removeObserver(this);
+    _authSub?.cancel();
+    ThemeModeService.instance.removeListener(_onTheme);
     super.dispose();
   }
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (BiometricService.instance.isAuthenticating) return;
-    final downloading = LockService.instance.isKeepAwakeActive;
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.hidden) {
-      if (!downloading) {
-        context.read<AppState>().onAppPaused();
-      }
-    } else if (state == AppLifecycleState.resumed) {
-      unawaited(context.read<AppState>().onAppResumed());
-      if (_loggedIn && DualAuth.instance.disciplineLoggedIn) {
-        context.read<AppState>().syncCloud();
-      }
-    }
+  void _onTheme() {
+    if (mounted) setState(() {});
   }
 
   Future<void> _onLoggedIn() async {
-    if (DualAuth.instance.disciplineLoggedIn) {
-      await context.read<AppState>().syncCloud();
-    }
     if (!mounted) return;
-    setState(() => _loggedIn = true);
+    setState(() => _loggedIn = SupabaseSyncService.instance.isLoggedIn);
+  }
+
+  Future<void> _checkUpdate() async {
+    if (_updateChecked) return;
+    _updateChecked = true;
+    final info = await UpdateService.checkForUpdate();
+    final context = _navigatorKey.currentContext;
+    if (info == null || context == null || !context.mounted) return;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: !info.force,
+      builder: (context) => AlertDialog(
+        title: Text('새 버전 ${info.latestVersion}'),
+        content: info.message.isEmpty ? null : Text(info.message),
+        actions: [
+          if (!info.force)
+            TextButton(
+              onPressed: () {
+                unawaited(UpdateService.dismiss(info));
+                Navigator.pop(context);
+              },
+              child: const Text('나중에'),
+            ),
+          FilledButton(
+            onPressed: () => UpdateService.openUpdate(info),
+            child: const Text('업데이트'),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final appState = context.watch<AppState>();
-    final themeMode = appState.themeMode;
-    final isDark = themeMode == ThemeMode.dark;
-    final locked = appState.isLocked;
-    final auth = DualAuth.instance;
-
-    Widget home;
+    final Widget home;
     if (!_loggedIn) {
       home = LoginScreen(onLoggedIn: _onLoggedIn);
-    } else if (locked) {
-      home = const LockScreen();
     } else {
-      final mode = _mode ?? AppMode.discipline;
-      final disciplineNotice =
-          mode == AppMode.discipline && !auth.disciplineLoggedIn
-          ? auth.disciplineError
-          : null;
-      home = ModeFrame(
-        mode: mode,
-        notice: disciplineNotice,
-        onNotice: disciplineNotice == null
-            ? null
-            : () => unawaited(retryModeLogin(context, AppMode.discipline)),
-        onSelect: (next) => setState(() => _mode = next),
-        child: mode == AppMode.discipline
-            ? const AppShell()
-            : auth.webtoonLoggedIn
-            ? const WebtoonApp()
-            : const WebtoonCloudGate(),
+      home = ListenableBuilder(
+        listenable: LockService.instance,
+        builder: (context, _) {
+          final lock = LockService.instance;
+          if (!lock.isLocked) {
+            WidgetsBinding.instance.addPostFrameCallback(
+              (_) => unawaited(_checkUpdate()),
+            );
+          }
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              lock.isLocked ? const LockScreen() : const WebtoonApp(),
+              if (lock.privacyShieldVisible)
+                ColoredBox(
+                  color: Colors.black,
+                  child: Center(
+                    child: Icon(
+                      Icons.lock_rounded,
+                      color: Colors.white.withValues(alpha: 0.8),
+                      size: 42,
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
       );
     }
 
-    return ListenableBuilder(
-      listenable: auth,
-      builder: (context, _) {
-        return MaterialApp(
-          title: '절제',
-          debugShowCheckedModeBanner: false,
-          theme: AppTheme.light,
-          darkTheme: AppTheme.dark,
-          themeMode: themeMode,
-          builder: (context, child) {
-            final palette =
-                Theme.of(context).extension<AppPalette>() ??
-                (isDark ? AppPalette.dark : AppPalette.light);
-            AppColors.bind(palette);
-            SystemChrome.setSystemUIOverlayStyle(AppTheme.overlay(isDark));
-            return child ?? const SizedBox.shrink();
-          },
-          home: home,
-        );
-      },
+    return MaterialApp(
+      title: 'kkd',
+      navigatorKey: _navigatorKey,
+      debugShowCheckedModeBanner: false,
+      theme: AppTheme.light(),
+      darkTheme: AppTheme.dark(),
+      themeMode: ThemeModeService.instance.mode,
+      home: home,
     );
   }
 }

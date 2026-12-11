@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../config/supabase_config.dart';
 import '../utils/backup_merge.dart';
 import 'storage_service.dart';
 
@@ -14,13 +15,16 @@ enum WebtoonSyncStatus {
   remoteEmpty,
 }
 
-/// 이메일 로그인 사용자별 webtoon_app_data JSON 동기화.
+/// 이메일 로그인 사용자별 webtoon.app_data JSON 동기화.
 /// 클라이언트는 껍데기 앱이 attach 합니다. Supabase.initialize 는 쓰지 않습니다.
 class SupabaseSyncService {
   SupabaseSyncService._();
   static final instance = SupabaseSyncService._();
 
-  static const _table = 'webtoon_app_data';
+  static const _table = 'app_data';
+
+  SupabaseQueryBuilder get _rows =>
+      _client.schema(SupabaseConfig.schema).from(_table);
 
   /// 설정되면 로그아웃은 껍데기가 두 계정을 함께 끊습니다.
   Future<void> Function()? hostSignOut;
@@ -124,8 +128,7 @@ class SupabaseSyncService {
       final uid = currentUser?.id;
       if (uid == null) return null;
 
-      final row = await _client
-          .from(_table)
+      final row = await _rows
           .select('payload, updated_at')
           .eq('user_id', uid)
           .maybeSingle();
@@ -175,7 +178,7 @@ class SupabaseSyncService {
       final uid = currentUser?.id;
       if (uid == null) return false;
 
-      await _client.from(_table).upsert({
+      await _rows.upsert({
         'user_id': uid,
         'payload': backupRoot,
         'updated_at': DateTime.now().toUtc().toIso8601String(),

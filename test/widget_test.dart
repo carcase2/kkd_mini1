@@ -1,20 +1,13 @@
-import 'package:flutter_test/flutter_test.dart';
-import 'package:provider/provider.dart';
-
 import 'package:discipline_tracker/main.dart';
-import 'package:discipline_tracker/providers/app_state.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:webtoon_reader/screens/login_screen.dart';
 
 void main() {
-  testWidgets('App loads home', (WidgetTester tester) async {
-    final appState = AppState();
-    // skip load for unit test (empty state)
-    await tester.pumpWidget(
-      ChangeNotifierProvider.value(
-        value: appState,
-        child: const DisciplineApp(),
-      ),
-    );
+  testWidgets('로그인 전에는 만화 로그인 화면을 연다', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await tester.pumpWidget(const KkdApp());
     await tester.pump();
-    expect(find.text('절제'), findsOneWidget);
+    expect(find.byType(LoginScreen), findsOneWidget);
   });
 }
